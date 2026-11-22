@@ -5,6 +5,7 @@
 
 const loggedInUsers = new Map(); // socketId -> { username, avatarColor, location }
 const anonymousPresences = new Map(); // zone_id -> { event, receivedAt }
+let cameraEnabled = false;
 
 // A zone with no sensor:update in this window is treated as stale and
 // dropped, rather than shown to the Digital Twin as permanent occupancy.
@@ -59,6 +60,18 @@ function getState() {
   };
 }
 
+function isCameraEnabled() {
+  return cameraEnabled;
+}
+
+function setCameraPermission(enabled) {
+  cameraEnabled = Boolean(enabled);
+  if (!cameraEnabled) {
+    anonymousPresences.clear();
+  }
+  return cameraEnabled;
+}
+
 module.exports = {
   isUsernameTaken,
   addLoggedInUser,
@@ -67,5 +80,7 @@ module.exports = {
   upsertAnonymousPresence,
   getAnonymousPresences,
   getState,
+  isCameraEnabled,
+  setCameraPermission,
   PRESENCE_TTL_MS
 };

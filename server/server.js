@@ -14,6 +14,7 @@ const CORS_ORIGIN = process.env.CORS_ORIGIN || "*";
 
 const app = express();
 app.use(cors({ origin: CORS_ORIGIN }));
+app.use(express.json());
 
 const server = http.createServer(app);
 const io = new Server(server, {
@@ -34,7 +35,38 @@ function broadcastState() {
   io.emit("state:update", state.getState());
 }
 
+function updateCameraPermission(enabled) {
+  const allowed = state.setCameraPermission(Boolean(enabled));
+  io.emit("camera:permission", { enabled: allowed });
+  broadcastState();
+  return allowed;
+}
+
+app.get("/api/camera/permission", (req, res) => {
+  res.json({ enabled: state.isCameraEnabled() });
+});
+
+app.post("/api/camera/permission", (req, res) => {
+  const { enabled } = req.body || {};
+  if (typeof enabled !== "boolean") {
+    return res.status(400).json({ message: "Field 'enabled' must be a boolean" });
+  }
+  const allowed = updateCameraPermission(enabled);
+  res.json({ enabled: allowed });
+});
+
 io.on("connection", (socket) => {
+
+  // Send the current camera permission state to the newly connected client
+  socket.emit("camera:permission", { enabled: state.isCameraEnabled() });
+
+  // Allow clients to request a change in camera permission state. The server will broadcast the new state to all clients.
+  socket.on("camera:set-permission", (payload) => {
+    const enabled =
+      typeof payload === "boolean" ? payload : Boolean(payload?.enabled);
+    updateCameraPermission(enabled);
+  });
+
   // Demo login flow (UC_1) — named users
   socket.on("login", (payload) => {
     if (!validateLogin(payload)) {
