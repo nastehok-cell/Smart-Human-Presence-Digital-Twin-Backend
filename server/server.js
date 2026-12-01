@@ -5,7 +5,7 @@ const cors = require("cors");
 const { Server } = require("socket.io");
 
 const state = require("./state");
-const { validateSensorUpdate, validateLogin } = require("./schema");
+const { validateSensorUpdate, validateLogin, validateTracksUpdate, validatePersonLost } = require("./schema");
 const mapData = require("./map.json");
 
 const PORT = process.env.PORT || 3000;
@@ -77,6 +77,22 @@ io.on("connection", (socket) => {
       return;
     }
     state.upsertAnonymousPresence(payload);
+  });
+
+    socket.on("tracks:update", (payload) => {
+    if (!validateTracksUpdate(payload)) {
+      socket.emit("sensor:error", {
+        message: "Invalid tracks event",
+        errors: validateTracksUpdate.errors,
+      });
+      return;
+    }
+    state.setPeople(payload.people);
+  });
+
+  socket.on("person:lost", (payload) => {
+    if (!validatePersonLost(payload)) return;
+    state.removePerson(payload.person_id);
   });
 
   socket.on("disconnect", () => {

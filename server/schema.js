@@ -38,7 +38,59 @@ const loginSchema = {
   }
 };
 
+const tracksUpdateSchema = {
+  type: "object",
+  required: ["tracks", "timestamp", "people"],
+  additionalProperties: false,
+  properties: {
+    timestamp: {
+      type: "string"
+    },
+    tracks: {
+      type: "array",
+      items: {
+        type: "object",
+        required: ["camera_id", "track_id", "person_id", "x", "y", "in_checkin_zone"],
+        additionalProperties: false,
+        properties: {
+          camera_id: { type: "integer" },
+          track_id: { type: "integer" },
+          person_id: {type: ["integer", "null"]},
+          x: { type: "number" },
+          y: { type: "number" },
+          in_checkin_zone: {type: "boolean"}
+        }
+      }
+    },
+    people: {
+      type: "array",
+      items: {
+        type: "object",
+        required: ["person_id", "x", "y", "in_checkin_zone"],
+        additionalProperties: false,
+        properties: {
+          person_id: { type: "integer" },
+          x: { type: "number" },
+          y: { type: "number" },
+          in_checkin_zone: { type: "boolean" }
+        }
+      }
+    }
+  }
+};
+
+const personLostSchema = {
+  type: "object",
+  required: ["person_id"],
+  additionalProperties: false,
+  properties: {
+    person_id: { type: "integer" }
+  }
+}
+
 module.exports = {
   validateSensorUpdate: ajv.compile(sensorUpdateSchema),
-  validateLogin: ajv.compile(loginSchema)
+  validateLogin: ajv.compile(loginSchema),
+  validateTracksUpdate: ajv.compile(tracksUpdateSchema),
+  validatePersonLost: ajv.compile(personLostSchema)
 };

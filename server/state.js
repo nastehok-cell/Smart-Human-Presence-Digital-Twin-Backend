@@ -6,6 +6,9 @@
 const loggedInUsers = new Map(); // socketId -> { username, avatarColor, location }
 const anonymousPresences = new Map(); // zone_id -> { event, receivedAt }
 
+let latestPeople = [];
+let latestPeopleAt = 0;
+
 // A zone with no sensor:update in this window is treated as stale and
 // dropped, rather than shown to the Digital Twin as permanent occupancy.
 const PRESENCE_TTL_MS = 5000;
@@ -59,6 +62,20 @@ function getState() {
   };
 }
 
+function setPeople(people) {
+  latestPeople = people;
+  latestPeopleAt = Date.now();
+}
+
+function getPeople() {
+  if (Date.now() - latestPeopleAt > 3000) return []; 
+  return latestPeople;
+}
+
+function removePerson(personId) {
+  latestPeople = latestPeople.filter((p) => p.person_id !== personId);
+}
+
 module.exports = {
   isUsernameTaken,
   addLoggedInUser,
@@ -67,5 +84,8 @@ module.exports = {
   upsertAnonymousPresence,
   getAnonymousPresences,
   getState,
-  PRESENCE_TTL_MS
+  setPeople,
+  getPeople,
+  removePerson,
+  PRESENCE_TTL_MS,
 };
