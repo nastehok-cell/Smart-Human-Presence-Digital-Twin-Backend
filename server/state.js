@@ -2,16 +2,23 @@
 // Keeps two separate states, as required by the privacy-by-design architecture:
 //   loggedInUsers      - named users from the login demo (UC_1)
 //   anonymousPresences - anonymous per-zone occupancy from the sensor pipeline
+// plus the camera's people (tracks:update, one entry per person_id, merged
+// across cameras). The only link between a name and a person is
+// user.personId, set at check-in and removed on person:lost. It never leaves
+// the backend except to the logged-in frontend (never to /api/presence).
 
-const loggedInUsers = new Map(); // socketId -> { username, avatarColor, location }
+const loggedInUsers = new Map(); // socketId -> { username, avatarColor, location, personId }
 const anonymousPresences = new Map(); // zone_id -> { event, receivedAt }
-
-let latestPeople = [];
-let latestPeopleAt = 0;
+const people = new Map(); // String(person_id) -> { person_id, x, y, in_checkin_zone }
+let peopleReceivedAt = 0;
 
 // A zone with no sensor:update in this window is treated as stale and
 // dropped, rather than shown to the Digital Twin as permanent occupancy.
 const PRESENCE_TTL_MS = 5000;
+
+// People are hidden from the map if tracks:update stops arriving for this long.
+// Bindings are NOT removed by this; only person:lost or a camera disconnect does that.
+const PEOPLE_TTL_MS = 3000;
 
 function isUsernameTaken(username) {
   const lower = username.toLowerCase();
@@ -22,7 +29,7 @@ function isUsernameTaken(username) {
 }
 
 function addLoggedInUser(socketId, { username, avatarColor }) {
-  const user = { username, avatarColor, location: { x: 0, y: 0 } };
+  const user = { username, avatarColor, location: { x: 0, y: 0 }, personId: null };
   loggedInUsers.set(socketId, user);
   return user;
 }
@@ -36,6 +43,63 @@ function updateUserLocation(socketId, location) {
 
 function removeLoggedInUser(socketId) {
   loggedInUsers.delete(socketId);
+}
+
+function getLoggedInUser(socketId) {
+  return loggedInUsers.get(socketId) ?? null;
+}
+
+// tracks:update carries the full current list of people, so it replaces the previous one
+function setPeople(list) {
+  people.clear();
+  for (const person of list) people.set(String(person.person_id), person);
+  peopleReceivedAt = Date.now();
+}
+
+function getPeople() {
+  if (Date.now() - peopleReceivedAt > PEOPLE_TTL_MS) return [];
+  return Array.from(people.values());
+}
+
+function findUserByPerson(personId) {
+  const key = String(personId);
+  for (const [socketId, user] of loggedInUsers) {
+    if (user.personId !== null && String(user.personId) === key) return socketId;
+  }
+  return null;
+}
+
+// Links a checked-in person to a user. Never takes a person already bound to someone else.
+function bindPerson(socketId, personId) {
+  const user = loggedInUsers.get(socketId);
+  if (!user) return { ok: false, reason: "not_logged_in" };
+  const owner = findUserByPerson(personId);
+  if (owner !== null && owner !== socketId) return { ok: false, reason: "person_taken" };
+  user.personId = personId;
+  return { ok: true };
+}
+
+// person:lost - the person becomes anonymous. Returns the socket id that was bound, or null.
+function removePerson(personId) {
+  people.delete(String(personId));
+  const socketId = findUserByPerson(personId);
+  if (socketId !== null) loggedInUsers.get(socketId).personId = null;
+  return socketId;
+}
+
+// Camera disconnected or filming stopped: person ids mean nothing any more.
+// Returns the unbound socket ids.
+function clearPeople() {
+  people.clear();
+  peopleReceivedAt = 0;
+  const unbound = [];
+  for (const [socketId, user] of loggedInUsers) {
+    if (user.personId !== null) {
+      user.personId = null;
+      unbound.push(socketId);
+    }
+  }
+  return unbound;
 }
 
 function upsertAnonymousPresence(event) {
@@ -56,24 +120,23 @@ function getAnonymousPresences() {
 }
 
 function getState() {
+  const currentPeople = getPeople();
+  const byKey = new Map(currentPeople.map((p) => [String(p.person_id), p]));
+  const users = Array.from(loggedInUsers.values(), (user) => {
+    // A checked-in user's location follows their person
+    const person = user.personId !== null ? byKey.get(String(user.personId)) : null;
+    return person ? { ...user, location: { x: person.x, y: person.y } } : { ...user };
+  });
   return {
-    loggedInUsers: Array.from(loggedInUsers.values()),
-    anonymousPresences: getAnonymousPresences()
+    loggedInUsers: users,
+    anonymousPresences: getAnonymousPresences(),
+    // Unbound people have user: null and are shown as "Anonymous"
+    people: currentPeople.map((person) => {
+      const socketId = findUserByPerson(person.person_id);
+      const user = socketId !== null ? loggedInUsers.get(socketId) : null;
+      return { ...person, user: user ? { username: user.username, avatarColor: user.avatarColor } : null };
+    })
   };
-}
-
-function setPeople(people) {
-  latestPeople = people;
-  latestPeopleAt = Date.now();
-}
-
-function getPeople() {
-  if (Date.now() - latestPeopleAt > 3000) return []; 
-  return latestPeople;
-}
-
-function removePerson(personId) {
-  latestPeople = latestPeople.filter((p) => p.person_id !== personId);
 }
 
 module.exports = {
@@ -81,11 +144,15 @@ module.exports = {
   addLoggedInUser,
   updateUserLocation,
   removeLoggedInUser,
+  getLoggedInUser,
+  setPeople,
+  getPeople,
+  bindPerson,
+  removePerson,
+  clearPeople,
   upsertAnonymousPresence,
   getAnonymousPresences,
   getState,
-  setPeople,
-  getPeople,
-  removePerson,
   PRESENCE_TTL_MS,
+  PEOPLE_TTL_MS
 };

@@ -38,44 +38,46 @@ const loginSchema = {
   }
 };
 
-const tracksUpdateSchema = {
+// Camera tracker contract, as sent by the sensor's tracking.py.
+// One Python process can run several cameras; it merges their tracks into
+// people (person_id). additionalProperties: false so nothing else (names,
+// images) can slip through.
+const personId = { type: "integer", minimum: 0 };
+
+const trackSchema = {
   type: "object",
-  required: ["tracks", "timestamp", "people"],
+  required: ["camera_id", "track_id", "person_id", "x", "y", "in_checkin_zone"],
   additionalProperties: false,
   properties: {
-    timestamp: {
-      type: "string"
-    },
-    tracks: {
-      type: "array",
-      items: {
-        type: "object",
-        required: ["camera_id", "track_id", "person_id", "x", "y", "in_checkin_zone"],
-        additionalProperties: false,
-        properties: {
-          camera_id: { type: "integer" },
-          track_id: { type: "integer" },
-          person_id: {type: ["integer", "null"]},
-          x: { type: "number" },
-          y: { type: "number" },
-          in_checkin_zone: {type: "boolean"}
-        }
-      }
-    },
-    people: {
-      type: "array",
-      items: {
-        type: "object",
-        required: ["person_id", "x", "y", "in_checkin_zone"],
-        additionalProperties: false,
-        properties: {
-          person_id: { type: "integer" },
-          x: { type: "number" },
-          y: { type: "number" },
-          in_checkin_zone: { type: "boolean" }
-        }
-      }
-    }
+    camera_id: { type: "integer" },
+    track_id: { type: "integer" },
+    person_id: { anyOf: [personId, { type: "null" }] },
+    x: { type: "number" },
+    y: { type: "number" },
+    in_checkin_zone: { type: "boolean" }
+  }
+};
+
+const personSchema = {
+  type: "object",
+  required: ["person_id", "x", "y", "in_checkin_zone"],
+  additionalProperties: false,
+  properties: {
+    person_id: personId,
+    x: { type: "number" },
+    y: { type: "number" },
+    in_checkin_zone: { type: "boolean" }
+  }
+};
+
+const tracksUpdateSchema = {
+  type: "object",
+  required: ["timestamp", "tracks", "people"],
+  additionalProperties: false,
+  properties: {
+    timestamp: { type: "string" },
+    tracks: { type: "array", maxItems: 400, items: trackSchema },
+    people: { type: "array", maxItems: 200, items: personSchema }
   }
 };
 
@@ -83,14 +85,34 @@ const personLostSchema = {
   type: "object",
   required: ["person_id"],
   additionalProperties: false,
+  properties: { person_id: personId }
+};
+
+// The camera's reply (Socket.IO acknowledgement) to checkin:query:
+// the people and tracks currently in the check-in zone
+const checkinReplySchema = {
+  type: "object",
+  required: ["people"],
+  additionalProperties: false,
   properties: {
-    person_id: { type: "integer" }
+    people: { type: "array", maxItems: 200, items: personSchema },
+    tracks: { type: "array", maxItems: 400, items: trackSchema }
   }
-}
+};
+
+// Kill switch: optional explicit report from a camera
+const cameraStatusSchema = {
+  type: "object",
+  required: ["state"],
+  additionalProperties: false,
+  properties: { state: { enum: ["on", "off"] } }
+};
 
 module.exports = {
+  validateCameraStatus: ajv.compile(cameraStatusSchema),
   validateSensorUpdate: ajv.compile(sensorUpdateSchema),
   validateLogin: ajv.compile(loginSchema),
   validateTracksUpdate: ajv.compile(tracksUpdateSchema),
-  validatePersonLost: ajv.compile(personLostSchema)
+  validatePersonLost: ajv.compile(personLostSchema),
+  validateCheckinReply: ajv.compile(checkinReplySchema)
 };

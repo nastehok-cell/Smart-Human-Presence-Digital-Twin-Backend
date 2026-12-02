@@ -50,3 +50,25 @@ test("validateLogin rejects a malformed color", () => {
 test("validateLogin rejects an empty username", () => {
   assert.equal(validateLogin({ username: "", avatarColor: "#ff0000" }), false);
 });
+
+const { validateTracksUpdate, validatePersonLost, validateCheckinReply } = require("../schema");
+
+const sensorTrack = { camera_id: 0, track_id: 4, person_id: 1, x: 1, y: 2, in_checkin_zone: true };
+const sensorPerson = { person_id: 1, x: 1, y: 2, in_checkin_zone: true };
+
+test("tracks:update accepts the sensor's payload and rejects extra fields", () => {
+  const payload = { timestamp: "2026-12-02T12:00:00.000Z", tracks: [sensorTrack], people: [sensorPerson] };
+  assert.equal(validateTracksUpdate(payload), true);
+  assert.equal(validateTracksUpdate({ ...payload, tracks: [{ ...sensorTrack, person_id: null }] }), true);
+  assert.equal(validateTracksUpdate({ ...payload, people: [{ ...sensorPerson, name: "alice" }] }), false);
+  assert.equal(validateTracksUpdate({ ...payload, people: [{ ...sensorPerson, in_checkin_zone: undefined }] }), false);
+  assert.equal(validateTracksUpdate([sensorPerson]), false);
+});
+
+test("person:lost and the checkin:query reply", () => {
+  assert.equal(validatePersonLost({ person_id: 3 }), true);
+  assert.equal(validatePersonLost({}), false);
+  assert.equal(validateCheckinReply({ people: [sensorPerson], tracks: [sensorTrack] }), true);
+  assert.equal(validateCheckinReply({ people: [] }), true);
+  assert.equal(validateCheckinReply({ track_ids: [1] }), false);
+});
