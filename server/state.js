@@ -7,7 +7,12 @@
 // user.personId, set at check-in and removed on person:lost. It never leaves
 // the backend except to the logged-in frontend (never to /api/presence).
 
+const crypto = require("crypto");
+
 const loggedInUsers = new Map(); // socketId -> { username, avatarColor, location, personId }
+// sessionId -> socketId. Lets a phone that lost its connection get its login back.
+// Kept apart from the users so a session id is never sent to other clients.
+const sessions = new Map();
 const anonymousPresences = new Map(); // zone_id -> { event, receivedAt }
 const people = new Map(); // String(person_id) -> { person_id, x, y, in_checkin_zone }
 let peopleReceivedAt = 0;
@@ -43,6 +48,32 @@ function updateUserLocation(socketId, location) {
 
 function removeLoggedInUser(socketId) {
   loggedInUsers.delete(socketId);
+  for (const [sessionId, owner] of sessions) {
+    if (owner === socketId) sessions.delete(sessionId);
+  }
+}
+
+// Secret handed only to the user who logged in
+function createSession(socketId) {
+  const sessionId = crypto.randomBytes(24).toString("hex");
+  sessions.set(sessionId, socketId);
+  return sessionId;
+}
+
+// Moves a login (with its camera binding) to the phone's new connection.
+// Returns { user, previousSocketId } or null if the session is unknown or expired.
+function resumeSession(sessionId, socketId) {
+  const previousSocketId = sessions.get(sessionId);
+  if (previousSocketId === undefined) return null;
+  const user = loggedInUsers.get(previousSocketId);
+  if (!user) {
+    sessions.delete(sessionId);
+    return null;
+  }
+  loggedInUsers.delete(previousSocketId);
+  loggedInUsers.set(socketId, user);
+  sessions.set(sessionId, socketId);
+  return { user, previousSocketId };
 }
 
 function getLoggedInUser(socketId) {
@@ -67,6 +98,10 @@ function findUserByPerson(personId) {
     if (user.personId !== null && String(user.personId) === key) return socketId;
   }
   return null;
+}
+
+function isPersonBound(personId) {
+  return findUserByPerson(personId) !== null;
 }
 
 // Links a checked-in person to a user. Never takes a person already bound to someone else.
@@ -145,9 +180,12 @@ module.exports = {
   updateUserLocation,
   removeLoggedInUser,
   getLoggedInUser,
+  createSession,
+  resumeSession,
   setPeople,
   getPeople,
   bindPerson,
+  isPersonBound,
   removePerson,
   clearPeople,
   upsertAnonymousPresence,

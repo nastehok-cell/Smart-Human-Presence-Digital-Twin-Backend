@@ -119,3 +119,36 @@ test("getPeople hides people when tracks:update stops arriving", () => {
     state.clearPeople();
   }
 });
+
+test("resumeSession moves the login and its camera binding to the new connection", () => {
+  state.addLoggedInUser("phone-old", { username: "frank", avatarColor: "#111111" });
+  state.bindPerson("phone-old", 42);
+  const sessionId = state.createSession("phone-old");
+
+  const resumed = state.resumeSession(sessionId, "phone-new");
+  assert.equal(resumed.previousSocketId, "phone-old");
+  assert.equal(state.getLoggedInUser("phone-old"), null);
+  assert.equal(state.getLoggedInUser("phone-new").username, "frank");
+  assert.equal(state.getLoggedInUser("phone-new").personId, 42);
+
+  // The same session works again after another reconnect
+  assert.equal(state.resumeSession(sessionId, "phone-newer").previousSocketId, "phone-new");
+  state.removeLoggedInUser("phone-newer");
+});
+
+test("resumeSession refuses unknown sessions and logged-out users", () => {
+  assert.equal(state.resumeSession("no-such-session", "phone-x"), null);
+
+  state.addLoggedInUser("phone-y", { username: "gina", avatarColor: "#222222" });
+  const sessionId = state.createSession("phone-y");
+  state.removeLoggedInUser("phone-y");
+  assert.equal(state.resumeSession(sessionId, "phone-z"), null);
+  assert.equal(state.getLoggedInUser("phone-z"), null);
+});
+
+test("getState never exposes session ids", () => {
+  state.addLoggedInUser("phone-s", { username: "hank", avatarColor: "#333333" });
+  const sessionId = state.createSession("phone-s");
+  assert.equal(JSON.stringify(state.getState()).includes(sessionId), false);
+  state.removeLoggedInUser("phone-s");
+});

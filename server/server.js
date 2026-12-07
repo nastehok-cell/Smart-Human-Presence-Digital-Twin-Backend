@@ -14,6 +14,7 @@ const {
 } = require("./schema");
 const privacy = require("./privacy");
 const { createCheckin, CAMERA_ROOM, MESSAGES } = require("./checkin");
+const { createSpotCheckin, SPOT_MESSAGES } = require("./spot");
 const mapData = require("./map.json");
 
 const PORT = process.env.PORT || 3000;
@@ -21,6 +22,15 @@ const BROADCAST_INTERVAL_MS = 500;
 const CORS_ORIGIN = process.env.CORS_ORIGIN || "*";
 // Set CHECKIN_REQUIRED=false to log in without a camera (old demo behaviour, no binding)
 const CHECKIN_REQUIRED = process.env.CHECKIN_REQUIRED !== "false";
+// zone (default): the login is linked to the one person in the check-in zone.
+// spot: the door camera checks that one person is at the door, then the login is
+// linked to the person who stands still on the check-in spot (see spot.js).
+const CHECKIN_MODE = process.env.CHECKIN_MODE === "spot" ? "spot" : "zone";
+// A login survives this long after its phone disconnects (screen lock, network hiccup),
+// so the phone can reconnect with session:resume and keep its camera binding
+const SESSION_GRACE_MS = Number(process.env.SESSION_GRACE_MS) || 10 * 60 * 1000;
+// socketId -> timer that removes the login if its phone does not come back
+const graceTimers = new Map();
 
 const app = express();
 app.use(cors({ origin: CORS_ORIGIN }));
@@ -41,6 +51,41 @@ app.get("/api/presence", (req, res) => {
 });
 
 const checkin = createCheckin(io);
+const spot = createSpotCheckin();
+
+// In spot mode the camera's answer is about the door, not the zone
+function checkinMessage(reason) {
+  if (CHECKIN_MODE === "spot" && (reason === "empty" || reason === "several")) {
+    return "Stand alone in front of the door camera";
+  }
+  return MESSAGES[reason] ?? SPOT_MESSAGES[reason];
+}
+
+// Tell waiting logins how it is going, and link the one standing still on the spot
+function runSpotCheckins() {
+  const isBound = (personId) => state.isPersonBound(personId);
+  let changed = false;
+  for (const r of spot.evaluate(Date.now(), isBound)) {
+    if (r.type === "bound") {
+      const bound = state.bindPerson(r.socketId, r.personId);
+      if (bound.ok) {
+        io.to(r.socketId).emit("checkin:success", { personId: r.personId });
+        changed = true;
+      } else {
+        io.to(r.socketId).emit("checkin:error", { message: checkinMessage(bound.reason), reason: bound.reason });
+      }
+    } else if (r.type === "timeout") {
+      io.to(r.socketId).emit("checkin:error", { message: SPOT_MESSAGES.spot_timeout, reason: "spot_timeout" });
+    } else if (r.changed) {
+      io.to(r.socketId).emit("checkin:progress", {
+        step: r.step,
+        secondsLeft: r.secondsLeft,
+        message: r.step === "hold" ? `Stand still... ${r.secondsLeft}` : SPOT_MESSAGES[r.step]
+      });
+    }
+  }
+  if (changed) broadcastState();
+}
 
 function broadcastState() {
   io.emit("state:update", {
@@ -151,7 +196,7 @@ io.on("connection", (socket) => {
     }
     if (!CHECKIN_REQUIRED) {
       const user = state.addLoggedInUser(socket.id, payload);
-      socket.emit("login:success", user);
+      socket.emit("login:success", { ...user, sessionId: state.createSession(socket.id) });
       broadcastState();
       return;
     }
@@ -161,13 +206,17 @@ io.on("connection", (socket) => {
       socket.emit("login:error", { message: MESSAGES.filming_off, reason: "filming_off" });
       return;
     }
+    if (CHECKIN_MODE === "spot" && spot.isBusy()) {
+      socket.emit("login:error", { message: SPOT_MESSAGES.spot_busy, reason: "spot_busy" });
+      return;
+    }
     checkinInProgress = true;
     const result = await checkin.query();
     checkinInProgress = false;
     if (!socket.connected) return;
 
     if (!result.ok) {
-      socket.emit("login:error", { message: MESSAGES[result.reason], reason: result.reason });
+      socket.emit("login:error", { message: checkinMessage(result.reason), reason: result.reason });
       return;
     }
     // Re-check: someone may have taken the name while we waited for the camera
@@ -175,14 +224,53 @@ io.on("connection", (socket) => {
       socket.emit("login:error", { message: "Username already taken" });
       return;
     }
+    if (CHECKIN_MODE === "spot") {
+      // One person at the door: log in, then link them on the check-in spot
+      if (!spot.start(socket.id, Date.now())) {
+        socket.emit("login:error", { message: SPOT_MESSAGES.spot_busy, reason: "spot_busy" });
+        return;
+      }
+      state.addLoggedInUser(socket.id, payload);
+      socket.emit("login:success", {
+        ...state.getLoggedInUser(socket.id),
+        sessionId: state.createSession(socket.id),
+        checkinPending: true
+      });
+      socket.emit("checkin:progress", { step: "walk", secondsLeft: 0, message: SPOT_MESSAGES.walk });
+      broadcastState();
+      return;
+    }
     state.addLoggedInUser(socket.id, payload);
     const bound = state.bindPerson(socket.id, result.personId);
     if (!bound.ok) {
       state.removeLoggedInUser(socket.id);
-      socket.emit("login:error", { message: MESSAGES[bound.reason], reason: bound.reason });
+      socket.emit("login:error", { message: checkinMessage(bound.reason), reason: bound.reason });
       return;
     }
-    socket.emit("login:success", state.getLoggedInUser(socket.id));
+    socket.emit("login:success", {
+      ...state.getLoggedInUser(socket.id),
+      sessionId: state.createSession(socket.id)
+    });
+    broadcastState();
+  });
+
+  // A phone that lost its connection gets its login (and camera binding) back
+  socket.on("session:resume", (payload) => {
+    const sessionId = payload?.sessionId;
+    if (typeof sessionId !== "string" || sessionId.length === 0 || sessionId.length > 100) {
+      socket.emit("session:expired");
+      return;
+    }
+    if (state.getLoggedInUser(socket.id)) return; // already logged in on this connection
+    const resumed = state.resumeSession(sessionId, socket.id);
+    if (!resumed) {
+      socket.emit("session:expired");
+      return;
+    }
+    clearTimeout(graceTimers.get(resumed.previousSocketId));
+    graceTimers.delete(resumed.previousSocketId);
+    spot.move(resumed.previousSocketId, socket.id);
+    socket.emit("session:resumed", state.getLoggedInUser(socket.id));
     broadcastState();
   });
 
@@ -198,6 +286,15 @@ io.on("connection", (socket) => {
       socket.emit("checkin:error", { message: MESSAGES.filming_off, reason: "filming_off" });
       return;
     }
+    if (CHECKIN_MODE === "spot") {
+      // Already inside: just stand still on the spot again
+      if (!spot.start(socket.id, Date.now())) {
+        socket.emit("checkin:error", { message: SPOT_MESSAGES.spot_busy, reason: "spot_busy" });
+        return;
+      }
+      socket.emit("checkin:progress", { step: "walk", secondsLeft: 0, message: SPOT_MESSAGES.walk });
+      return;
+    }
 
     checkinInProgress = true;
     const result = await checkin.query();
@@ -206,7 +303,7 @@ io.on("connection", (socket) => {
 
     const bound = result.ok ? state.bindPerson(socket.id, result.personId) : result;
     if (!bound.ok) {
-      socket.emit("checkin:error", { message: MESSAGES[bound.reason], reason: bound.reason });
+      socket.emit("checkin:error", { message: checkinMessage(bound.reason), reason: bound.reason });
       return;
     }
     socket.emit("checkin:success", { personId: result.personId });
@@ -228,7 +325,10 @@ io.on("connection", (socket) => {
   });
 
   socket.on("logout", () => {
+    spot.cancel(socket.id);
     state.removeLoggedInUser(socket.id);
+    clearTimeout(graceTimers.get(socket.id));
+    graceTimers.delete(socket.id);
     broadcastState();
   });
 
@@ -259,6 +359,10 @@ io.on("connection", (socket) => {
     privacy.markCameraActive(socket.id);
     if (!privacy.isFilmingAllowed()) return;
     state.setPeople(payload.people);
+    if (CHECKIN_MODE === "spot") {
+      spot.record(payload.people, Date.now());
+      runSpotCheckins();
+    }
   });
 
   // track:lost { camera_id, track_id } is also sent, but only matters to the
@@ -281,15 +385,24 @@ io.on("connection", (socket) => {
 
   socket.on("disconnect", () => {
     if (privacy.removeCamera(socket.id)) broadcastState();
-    state.removeLoggedInUser(socket.id);
-    broadcastState();
+    if (!state.getLoggedInUser(socket.id)) return;
+    // Keep the login for a while: the phone may just have locked its screen
+    const socketId = socket.id;
+    graceTimers.set(socketId, setTimeout(() => {
+      graceTimers.delete(socketId);
+      spot.cancel(socketId);
+      state.removeLoggedInUser(socketId);
+      broadcastState();
+    }, SESSION_GRACE_MS));
   });
 });
 
 // Periodic broadcast so anonymous presence updates reach clients even
 // without a login/logout event triggering it.
 setInterval(broadcastState, BROADCAST_INTERVAL_MS);
+// Time-outs also happen when the camera sends nothing
+if (CHECKIN_MODE === "spot") setInterval(runSpotCheckins, 1000);
 
 server.listen(PORT, () => {
-  console.log(`Server listening on http://localhost:${PORT}`);
+  console.log(`Server listening on http://localhost:${PORT} (check-in mode: ${CHECKIN_MODE})`);
 });
